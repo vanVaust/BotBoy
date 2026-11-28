@@ -644,3 +644,53 @@ class AnalysisUnitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# Six 100 MiB sparse files (one 4 KiB extent each), made with
+# `tar --sparse --format=gnu|posix -czf`; tarfile reads them as 600 MiB.
+_SPARSE_GNU_TGZ = "H4sIAAAAAAAAA+3cS2rDMBRAUS/FK5Dij+SFdAWdaBpIU+jya2fS0C8IC1NyzsRJHPyEhSd34BC75k6rJaXbcfX5ePs8pOk05jxNeft9WYbU9an90rru9eX6fOn77nI+X3/731/n/6kQS249Y9vgPM8/7P/wdf/XL3Pu+qfWC9scvv/3T8H9HVnv2fjdk1Ix4ONCwAN6O3oBAADA4UIsQ+sZVf1n0H/0H2AP+g8AABBimVrPqOo/k/6j/wB70H8AAIAQy9h6RlX/GfUf/QfYg/4DAACEWJq/Zqmq/yT9R/8B9qD/AAAAIZa59Yyq/jPrP/oPsAf9BwAAAADgsbwDkfqf/wB4AAA="
+_SPARSE_PAX_TGZ = "H4sIAAAAAAAAA+3dz27aMACAcc55Cp7A+F8ccuh122maNO0Boi2TmEqZEiZVe/oZDpTQtJ2c2JD0+12oEiKnSW3QJ0TF6kv1+KmuftRNuxKLKKTnrD0+epePUhm9ULmR2jljnN+upMnzxfIxzul0/Wn3VeNPJcVYN8jI5Xa/2dZ3qijzUpb++guzttrfD+cyv7d6trfUx73FYe/3l4+99m+G/yFW8cc4zPHCT+iX5v/h5878l8Xh6cs8/qk9zf9mt9u/9ry39k+UOF//f7ooY7y1/uuiuFz/c8v6n4TWy4+fv4n2d9W0tdhWv3bNncoutm4e/FaZaXu+9aHyK7/wfzOZMefbm7q6bzd//auCtOu8cFJmvMjcLLHyt+7r8c592NzXwhSFHXsdeH3+K/Vs/fdvCJWf/0nm5Dtf/3UmMytLlz3NVsmsAoD5SPJeGgAAAMBN6/Z/FWWMoP4v6f8pDO//KrD/u/Wx4ech/f907LUv3+T19/9x14Gg/i/p/ynQ/wFg3uj/AAAAALr930QZI6j/a/p/CsP7vwns/4UL//z/6dhrX77J6+//464DQf1f0/9ToP8DwLzR/wEAAAB0+7+OMkZQ/1f0/xSG938d2v91+Of/T8de+/JNXn//H3cdCOr/iv6fAv0fAOaN/g8AAACg2//j/MeFoP5v6f8pDO//Od//P2H9/X/cdSCo/1v6fwr0fwCYN/o/AAAAgG7/t1HGCOr/hv6fwvD+b0P7vxzQ/yX9fxz9/X/cdSCo/xv6fwr0fwCYN/o/AAAAAAAAALwv/wCv7tRBAKAAAA=="
+
+
+class SparseAndOffsetReviewTests(ArchiveTestCase):
+    def test_sparse_bombs_are_not_verified(self) -> None:
+        import base64
+
+        for label, blob in (("gnu", _SPARSE_GNU_TGZ), ("pax", _SPARSE_PAX_TGZ)):
+            with self.subTest(fmt=label):
+                name = self.put(f"sparse-{label}.tar.gz", base64.b64decode(blob))
+                listed = self.listing(name)
+                self.assertGreaterEqual(listed["data"]["ratio"], 100)
+                self.assertIn("overall compression ratio", "\n".join(listed["data"]["reasons"]))
+                self.assertTrue(all("sparse" in flags and "high-ratio" in flags
+                                    for entry, flags in self.flags(listed).items() if entry.endswith(tuple("123456"))))
+                checked = run(f"archive check {name}", self.ctx)
+                self.assertEqual(checked["data"]["verdict"], "unsafe", checked["output"])
+                self.assertEqual(checked["data"]["verified"], 0)
+                self.assertIn("sparse", checked["output"])
+
+    def test_sparse_members_within_budget_verify_with_caution(self) -> None:
+        import base64
+        from unittest import mock
+
+        from botboy.skills.native import archive as archive_mod
+
+        name = self.put("sparse.tar.gz", base64.b64decode(_SPARSE_GNU_TGZ))
+        with mock.patch.object(archive_mod, "STREAM_BUDGET_BYTES", 1024 ** 3):
+            checked = run(f"archive check {name}", self.ctx)
+        self.assertEqual(checked["data"]["verified"], 6, checked["output"])
+        self.assertEqual(checked["data"]["verdict"], "caution")  # flagged, but only the budget makes it unsafe
+
+    def test_overstated_directory_offset_is_an_archive_error(self) -> None:
+        data = bytearray(zip_bytes([("a.txt", b"hello")]))
+        eocd = data.rfind(b"PK\x05\x06")
+        offset = int.from_bytes(data[eocd + 16:eocd + 20], "little")
+        data[eocd + 16:eocd + 20] = (offset + 10).to_bytes(4, "little")
+        name = self.put("shifted.zip", bytes(data))
+        for action in ("list", "check", "read"):
+            with self.subTest(action=action):
+                command = f"archive {action} {name}" + (" a.txt" if action == "read" else "")
+                out = run(command, self.ctx)  # must not raise OSError
+                self.assertIsInstance(out, dict)
+                if action != "list":
+                    self.assertFalse(out["success"] and out["data"].get("verdict") == "ok", out["output"])

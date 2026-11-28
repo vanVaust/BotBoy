@@ -386,6 +386,9 @@ class GuardedFile:
         return self._raw.read(size)
 
     def seek(self, offset: int, whence: int = 0) -> int:
+        target = offset if whence == 0 else self._raw.tell() + offset if whence == 1 else self._size + offset
+        if target < 0:
+            raise ArchiveError("zip structure points before the start of the archive")
         return self._raw.seek(offset, whence)
 
     def tell(self) -> int:
@@ -731,6 +734,12 @@ def _zip_kind(info: zipfile.ZipInfo) -> Tuple[str, Optional[int]]:
 
 
 def _zip_data_start(archive: OpenArchive, info: zipfile.ZipInfo) -> Tuple[int, bytes]:
+    # zipfile shifts header_offset by the gap it infers between the end
+    # record's directory offset and where the directory really is; an
+    # overstated offset makes it negative, and seek() would raise OSError.
+    if not 0 <= info.header_offset <= archive.size - 30:
+        raise ArchiveError(f"local header offset {info.header_offset} of {safe_name(info.orig_filename)} "
+                           f"lies outside the archive")
     archive.raw.seek(info.header_offset)
     header = archive.raw.read(30)
     if len(header) < 30 or header[:4] != b"PK\x03\x04":
@@ -1032,8 +1041,17 @@ def _iter_tar(archive: OpenArchive, budget: Budget) -> Iterator[Tuple[tarfile.Ta
 
 def _tar_entry(info: tarfile.TarInfo) -> Entry:
     kind = _tar_kind(info)
-    return Entry(info.name, kind, info.size if kind == "file" else 0, None, info.mode,
-                 info.linkname if kind in {"symlink", "hardlink"} else "")
+    stored = None
+    if kind == "file" and info.issparse():
+        # GNU/pax sparse: ``size`` is the logical size extraction produces;
+        # only the mapped extents are stored. Treat the stored bytes like a
+        # compressed size so the per-member ratio check sees the expansion.
+        stored = sum(int(length) for _offset, length in (info.sparse or []))
+    entry = Entry(info.name, kind, info.size if kind == "file" else 0, stored, info.mode,
+                  info.linkname if kind in {"symlink", "hardlink"} else "")
+    if stored is not None:
+        entry.flags.append("sparse")
+    return entry
 
 
 def _single_stream_name(archive: OpenArchive) -> str:
@@ -1130,7 +1148,9 @@ def _summary(archive: OpenArchive, listing: Listing) -> Tuple[str, Dict[str, Any
     files = [e for e in listing.entries if e.kind == "file"]
     declared = sum(e.size for e in files)
     ratio = None
-    expanded = listing.decompressed if listing.decompressed is not None else declared
+    # The decompressed tar stream excludes sparse holes, but extraction
+    # writes them: the logical (declared) size bounds what extraction makes.
+    expanded = max(listing.decompressed, declared) if listing.decompressed is not None else declared
     if archive.size:
         ratio = round(expanded / archive.size, 2)
     extra = list(listing.extra)
@@ -1233,8 +1253,15 @@ def do_check(ctx: NativeSkillContext, user_path: str) -> dict:
         elif not stopped:
             # Compressed tar (and single compressed files): listing already
             # decompressed the whole stream, whose own checksums (gzip CRC32,
-            # bzip2 block CRCs, xz check) were verified by the decoder.
-            verified = sum(1 for e in listing.entries if e.kind == "file")
+            # bzip2 block CRCs, xz check) were verified by the decoder. Sparse
+            # members still expand on extraction, so their logical size must
+            # fit the same budget as decompressed bytes.
+            logical = sum(e.size for e in listing.entries if e.kind == "file")
+            if logical > budget.max_bytes:
+                stopped = (f"members expand to {logical} bytes on extraction, beyond the "
+                           f"{budget.max_bytes} byte budget (sparse files); possible bomb")
+            else:
+                verified = sum(1 for e in listing.entries if e.kind == "file")
         if stopped and not listing.stopped:
             listing.extra.append(f"UNSAFE {stopped}")
             listing.stopped = stopped
