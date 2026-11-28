@@ -666,3 +666,32 @@ class TwelfthReviewRoundTests(unittest.TestCase):
                     _json.dumps(result.get("data"), allow_nan=False)  # must not raise
         values = [row["v"] for row in self._run("data head n.csv", files)["data"]["rows"]]
         self.assertEqual(values, ["1e999", "-1e999", 2])
+
+
+class ThirteenthReviewRoundTests(unittest.TestCase):
+    def _run(self, command: str, files: dict) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name, content in files.items():
+                (root / name).write_text(content, encoding="utf-8")
+            return asyncio.run(data_skill.run(command, NativeSkillContext(workspace_root=root)))
+
+    def test_overflowing_numeric_strings_stay_out_of_aggregates(self) -> None:
+        import json as _json
+
+        files = {"x.csv": "v\n1e999\n2\n", "y.csv": "g,v\na,-1e999\na,4\nb,1e400\n"}
+        for command, expected in (
+            # Numeric aggregates skip the overflowing text; min/max over a column
+            # that now holds text use the documented text ordering.
+            ("data query x.csv agg max:v avg:v sum:v min:v", {"max_v": "2", "avg_v": 2.0, "sum_v": 2, "min_v": "1e999"}),
+            ("data query y.csv group by g agg max:v count", None),
+        ):
+            with self.subTest(command=command):
+                result = self._run(command + " format json", files)
+                self.assertTrue(result["success"], result["output"])
+                _json.dumps(result["data"], allow_nan=False)  # strict JSON must not raise
+                if expected:
+                    row = result["data"]["rows"][0]
+                    self.assertEqual({key: row[key] for key in expected}, expected)
+        sorted_rows = self._run("data query x.csv sort v desc format json", files)["data"]["rows"]
+        _json.dumps(sorted_rows, allow_nan=False)
