@@ -101,7 +101,10 @@ class NativeToolSpec(ToolSpec):
     def fixed_prefix(self) -> str:
         return self.command_template.split("{", 1)[0].strip()
 
-    def build_command(self, values: Mapping[str, str]) -> str:
+    def build_command(self, values: Mapping[str, str], *, trust: Optional[str] = None) -> str:
+        # ``trust`` is the engine's input label (see ToolSpec.build_command);
+        # native templates carry no {__trust__} field, so it is unused here.
+        del trust
         encoded = {}
         for name, spec in self.params.items():
             text = sanitize_argument(values[name], spec.max_chars, name)
