@@ -293,14 +293,19 @@ def _as_number(value: Any) -> Optional[Union[int, float]]:
     """
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
+    if isinstance(value, int):
         return value
+    if isinstance(value, float):
+        # inf/nan are not JSON numbers; aggregates over them would make the
+        # structured result unserialisable (strict JSON in /api/command).
+        return value if math.isfinite(value) else None
     if isinstance(value, str):
         text = value.strip()
         if _EXACT_INT_RE.fullmatch(text):
             return int(text)
         if _FLOAT_RE.fullmatch(text):
-            return float(text)
+            number = float(text)  # "1e999" overflows to inf: stays text
+            return number if math.isfinite(number) else None
     return None
 
 
