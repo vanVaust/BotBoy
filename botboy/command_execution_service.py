@@ -94,7 +94,29 @@ class CommandExecutionService:
         return (
             self.contract_remote_policy(contract) == "approval"
             and self._is_remote_request(approval_context, security_context)
+            and not self._is_operator_started_agent_step(approval_context, security_context)
         )
+
+    _OPERATOR_ROOTS = frozenset({"local", "operator"})
+
+    def _is_operator_started_agent_step(self, approval_context: Optional[dict],
+                                        security_context: Optional[SecurityContext] = None) -> bool:
+        """A secure-agent step inside a run the local operator started.
+
+        Such steps may use remote_policy: approval skills (workspace, data,
+        repo, sqlite, archive, fetch) like the operator could by typing them:
+        the agent's label policy still keeps untrusted data out of their
+        selectors and URLs, and their output stays untrusted. Only this
+        gate is relaxed; destructive commands and needs_approval contracts
+        are decided above and are unaffected. Every field checked here is
+        set server-side (the agent route copies the outer context's source
+        into ``root_source``); gateway payloads cannot supply them.
+        """
+        if security_context is not None and security_context.auth_source not in self._LOCAL_AUTH_SOURCES:
+            return False
+        from botboy.intelligence_route_support import operator_rooted_agent_step
+
+        return operator_rooted_agent_step(approval_context)
 
     @staticmethod
     def _has_server_approval(approval_context: dict) -> bool:
