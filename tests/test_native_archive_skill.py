@@ -694,3 +694,27 @@ class SparseAndOffsetReviewTests(ArchiveTestCase):
                 self.assertIsInstance(out, dict)
                 if action != "list":
                     self.assertFalse(out["success"] and out["data"].get("verdict") == "ok", out["output"])
+
+
+class MalformedSparseHeaderTests(ArchiveTestCase):
+    def _archive(self, mode: str, first_empty: bool) -> bytes:
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode=mode, format=tarfile.PAX_FORMAT) as tar:
+            if first_empty:
+                tar.addfile(tarfile.TarInfo("first"), io.BytesIO(b""))
+            bad = tarfile.TarInfo("bad")
+            bad.size = 4
+            bad.pax_headers = {"GNU.sparse.map": "0,nope", "GNU.sparse.size": "4"}
+            tar.addfile(bad, io.BytesIO(b"data"))
+        return out.getvalue()
+
+    def test_malformed_sparse_map_is_a_controlled_failure(self) -> None:
+        for mode, suffix in (("w", ".tar"), ("w:gz", ".tar.gz")):
+            for first_empty in (True, False):
+                name = self.put(f"bad{int(first_empty)}{suffix}", self._archive(mode, first_empty))
+                for command in (f"archive list {name}", f"archive check {name}", f"archive read {name} first"):
+                    with self.subTest(command=command, first_empty=first_empty):
+                        out = run(command, self.ctx)  # must not raise ValueError
+                        self.assertIsInstance(out, dict)
+                        if command.startswith("archive check"):
+                            self.assertNotEqual((out.get("data") or {}).get("verdict"), "ok", out["output"])

@@ -1012,6 +1012,13 @@ def iter_tar(archive: OpenArchive, budget: Budget) -> Iterator[Tuple[tarfile.Tar
         yield from _iter_tar(archive, budget)
     except RecursionError:
         raise ArchiveError("tar headers nest too deeply") from None
+    except ArchiveError:
+        raise  # includes BudgetExceeded: keep its meaning
+    except (ValueError, OverflowError, TypeError, IndexError) as exc:
+        # tarfile converts attacker-controlled pax/GNU fields with int(),
+        # slicing and struct; e.g. GNU.sparse.map=0,nope raises ValueError
+        # from next() or from opening the first member.
+        raise ArchiveError(f"malformed tar header field: {exc.__class__.__name__}: {exc}") from None
 
 
 def _iter_tar(archive: OpenArchive, budget: Budget) -> Iterator[Tuple[tarfile.TarFile, tarfile.TarInfo]]:
