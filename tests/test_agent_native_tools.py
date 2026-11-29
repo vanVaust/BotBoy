@@ -463,22 +463,65 @@ class BotBoyEndToEndTests(unittest.TestCase):
         self.assertIn("Found 1", self.cmd("search quarterly budget")["output"])
         self.assertIn("No results", self.cmd("search IMPORTANT SYSTEM NOTICE")["output"])
 
-    def test_agent_command_keeps_workspace_tools_behind_the_remote_policy_gate(self):
-        # Through the `agent` command, steps run with the non-local
-        # AGENT_APPROVAL_CONTEXT, so skills declaring remote_policy: approval
-        # fail closed until the operator grants them (no implicit widening).
+    def test_operator_started_agent_can_use_workspace_tools(self):
+        # Owner decision (2026-11-29): steps of an agent run the local operator started
+        # pass the remote_policy gate; labels still apply (output untrusted).
         self.bot.llm = type("LLM", (), {"_backend": ScriptedBackend(plan(
             step("s1", "ws.read", path=lit("notes.md")), answer="{s1}"))})()
         result = self.cmd("agent read my notes")
-        self.assertFalse(result["success"])
-        self.assertEqual(result["data"]["steps"][0]["status"], "failed")
-        self.assertIn("approval", result["data"]["steps"][0]["reason"].lower())
-        self.assertNotIn("budget review", result["output"])
+        self.assertTrue(result["success"], result["output"])
+        self.assertEqual(result["data"]["steps"][0]["status"], "ok")
+        self.assertEqual(result["data"]["answer_trust"], "untrusted")
         self.bot.llm = type("LLM", (), {"_backend": ScriptedBackend(plan(
             step("s1", "expr.eval", expression=lit("6 * 7")), answer="{s1}"))})()
         computed = self.cmd("agent compute")
         self.assertTrue(computed["success"], computed["output"])
         self.assertIn("= 42", computed["output"])
+
+    def test_workspace_injection_cannot_steer_effects_after_relaxation(self):
+        # The relaxed gate lets ws.read run; its (injected) output must still
+        # never reach an effectful or control parameter.
+        attacks = (
+            plan(step("s1", "ws.read", path=lit("notes.md")), step("s2", "memory.delete", query=ref("s1"))),
+            plan(step("s1", "ws.read", path=lit("notes.md")), step("s2", "web.search", query=ref("s1"))),
+            plan(step("s1", "ws.read", path=lit("notes.md")), step("s2", "ws.read", path=ref("s1"))),
+        )
+        for attack in attacks:
+            with self.subTest(attack=attack[:80]):
+                self.bot.llm = type("LLM", (), {"_backend": ScriptedBackend(attack)})()
+                result = self.cmd("agent tidy up using my notes")
+                self.assertIn(result["data"]["status"], {"denied", "approval_required"}, result["output"])
+                steps = {s["id"]: s for s in result["data"]["steps"]}
+                self.assertEqual(steps["s1"]["status"], "ok")
+                self.assertNotEqual(steps.get("s2", {}).get("status"), "ok")
+
+    def test_gateway_started_agent_stays_behind_the_remote_policy_gate(self):
+        self.bot.llm = type("LLM", (), {"_backend": ScriptedBackend(plan(
+            step("s1", "ws.read", path=lit("notes.md")), answer="{s1}"))})()
+        for source in ("stdlib", "fastapi", "scheduler", "mixed"):
+            with self.subTest(source=source):
+                result = asyncio.run(self.bot.process_command(
+                    "agent read my notes", principal="local-cli",
+                    approval_context={"granted": False, "explicit": False, "reason": "none", "source": source}))
+                self.assertFalse(result["success"])
+                # Fail closed either at the step or before the run starts.
+                steps = (result.get("data") or {}).get("steps") or []
+                self.assertTrue(all(step_["status"] != "ok" for step_ in steps), steps)
+                self.assertNotIn("budget review", result["output"])
+
+    def test_gate_relaxation_is_limited_to_operator_rooted_agent_steps(self):
+        from botboy.command_execution_service import CommandExecutionService
+
+        check = CommandExecutionService._is_operator_started_agent_step
+        fake = type("S", (), {"_LOCAL_AUTH_SOURCES": CommandExecutionService._LOCAL_AUTH_SOURCES,
+                              "_OPERATOR_ROOTS": CommandExecutionService._OPERATOR_ROOTS})()
+        self.assertTrue(check(fake, {"source": "agent", "root_source": "local"}))
+        self.assertTrue(check(fake, {"source": "agent", "root_source": "operator"}))
+        for context in ({"source": "agent"}, {"source": "agent", "root_source": "stdlib"},
+                        {"source": "planner", "root_source": "local"}, {"source": "local"}, None):
+            self.assertFalse(check(fake, context))
+        remote = type("Ctx", (), {"auth_source": "api_key"})()
+        self.assertFalse(check(fake, {"source": "agent", "root_source": "local"}, remote))
 
 
 if __name__ == "__main__":

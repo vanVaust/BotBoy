@@ -102,7 +102,11 @@ async def handle_intelligence_route(
                 allow_network=bool(contract.get("allow_network", False)),
                 allow_filesystem=bool(contract.get("allow_filesystem", False)),
                 needs_approval=bool(contract.get("needs_approval", False)),
-                approval_granted=bool((approval_context or {}).get("granted")),
+                # Owner decision (2026-11-29): an agent run the local operator
+                # started may use filesystem/network skills like the operator
+                # could by typing them; labels still gate their arguments.
+                approval_granted=bool((approval_context or {}).get("granted"))
+                or operator_rooted_agent_step(approval_context),
                 roles=roles,
             )
             if not policy.allowed:
@@ -232,6 +236,18 @@ async def handle_intelligence_route(
 # local-operator grant, so approval-gated commands stay gated (defence in depth
 # beneath the agent's own data-flow policy).
 AGENT_APPROVAL_CONTEXT = {"granted": False, "explicit": False, "reason": "agent_step", "source": "agent"}
+_OPERATOR_ROOTS = frozenset({"local", "operator"})
+
+
+def operator_rooted_agent_step(approval_context) -> bool:
+    """A secure-agent step inside a run the local operator started.
+
+    Both fields are set server-side: ``source`` by the agent route's step
+    context, ``root_source`` copied from the context of the outer ``agent``
+    call. Gateway payloads cannot supply either.
+    """
+    context = approval_context or {}
+    return context.get("source") == "agent" and context.get("root_source") in _OPERATOR_ROOTS
 
 _AGENT_USAGE = "Usage: agent <task>  |  agent --approve <approval-id>"
 _PENDING_TTL_S = 15 * 60
